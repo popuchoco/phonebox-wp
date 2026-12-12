@@ -80,6 +80,16 @@ namespace PhoneBox.WindowsPhone81
                             ClearPairAttempt(pairEpoch);
                             return PairResult.PinMismatch;
                         }
+                        catch (CertificateValidationException)
+                        {
+                            ClearPairAttempt(pairEpoch);
+                            return PairResult.CertificateValidationFailed;
+                        }
+                        catch (InvalidPairingDataException)
+                        {
+                            ClearPairAttempt(pairEpoch);
+                            return PairResult.InvalidPairingData;
+                        }
 
                         if (!IsPairAttemptCurrent(pairEpoch, cancellationToken))
                         {
@@ -394,28 +404,66 @@ namespace PhoneBox.WindowsPhone81
                         case SocketErrorStatus.ConnectionResetByPeer:
                         case SocketErrorStatus.HostIsDown:
                             throw new TransientConnectException("暫時無法連線到桌機代理。", ex);
+                        case SocketErrorStatus.CertificateExpired:
+                        case SocketErrorStatus.CertificateUntrustedRoot:
+                        case SocketErrorStatus.CertificateCommonNameIsIncorrect:
+                        case SocketErrorStatus.CertificateWrongUsage:
+                        case SocketErrorStatus.CertificateRevoked:
+                        case SocketErrorStatus.CertificateNoRevocationCheck:
+                        case SocketErrorStatus.CertificateRevocationServerOffline:
+                        case SocketErrorStatus.CertificateIsInvalid:
+                            throw new CertificateValidationException("TLS 憑證驗證失敗。", ex);
                         default:
                             throw new TerminalConnectException("桌機代理連線失敗。", ex);
                     }
                 }
             }
 
-            IReadOnlyList<ChainValidationResult> errors = socket.Information.ServerCertificateErrors;
-            for (int i = 0; i < errors.Count; i++)
+            try
             {
-                ChainValidationResult error = errors[i];
-                if (error != ChainValidationResult.Success &&
-                    error != ChainValidationResult.Untrusted &&
-                    error != ChainValidationResult.InvalidName &&
-                    error != ChainValidationResult.IncompleteChain)
-                    throw new PinMismatchException("TLS 憑證驗證失敗。");
+                IReadOnlyList<ChainValidationResult> errors = socket.Information.ServerCertificateErrors;
+                for (int i = 0; i < errors.Count; i++)
+                {
+                    ChainValidationResult error = errors[i];
+                    if (error != ChainValidationResult.Success &&
+                        error != ChainValidationResult.Untrusted &&
+                        error != ChainValidationResult.InvalidName &&
+                        error != ChainValidationResult.IncompleteChain)
+                        throw new CertificateValidationException("TLS 憑證驗證失敗。");
+                }
+            }
+            catch (CertificateValidationException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                throw new CertificateValidationException("無法檢查 TLS 憑證驗證結果。", ex);
             }
 
-            Certificate certificate = socket.Information.ServerCertificate;
-            if (certificate == null)
-                throw new PinMismatchException("TLS 連線未提供伺服器憑證。");
+            byte[] actual;
+            try
+            {
+                Certificate certificate = socket.Information.ServerCertificate;
+                if (certificate == null)
+                    throw new CertificateValidationException("TLS 連線未提供伺服器憑證。");
 
-            byte[] actual = Sha256(certificate.GetCertificateBlob());
+                IBuffer certificateBlob = certificate.GetCertificateBlob();
+                if (certificateBlob == null)
+                    throw new CertificateValidationException("無法讀取 TLS 伺服器憑證。");
+                actual = Sha256(certificateBlob);
+                if (actual == null || actual.Length != 32)
+                    throw new CertificateValidationException("無法驗證 TLS 伺服器憑證。");
+            }
+            catch (CertificateValidationException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                throw new CertificateValidationException("無法驗證 TLS 伺服器憑證。", ex);
+            }
+
             if (!FixedTimeEquals(actual, expected))
                 throw new PinMismatchException("伺服器憑證指紋不符。");
         }
@@ -433,14 +481,14 @@ namespace PhoneBox.WindowsPhone81
         private static byte[] ParseFingerprint(string fingerprint)
         {
             if (fingerprint == null || fingerprint.Length != 64)
-                throw new PinMismatchException("憑證指紋長度錯誤。");
+                throw new InvalidPairingDataException("憑證指紋長度錯誤。");
             byte[] result = new byte[32];
             for (int i = 0; i < result.Length; i++)
             {
                 int high = HexValue(fingerprint[i * 2]);
                 int low = HexValue(fingerprint[(i * 2) + 1]);
                 if (high < 0 || low < 0)
-                    throw new PinMismatchException("憑證指紋格式錯誤。");
+                    throw new InvalidPairingDataException("憑證指紋格式錯誤。");
                 result[i] = (byte)((high << 4) | low);
             }
             return result;
@@ -855,6 +903,17 @@ namespace PhoneBox.WindowsPhone81
             public PinMismatchException(string message) : base(message) { }
         }
 
+        private sealed class CertificateValidationException : IOException
+        {
+            public CertificateValidationException(string message) : base(message) { }
+            public CertificateValidationException(string message, Exception innerException) : base(message, innerException) { }
+        }
+
+        private sealed class InvalidPairingDataException : FormatException
+        {
+            public InvalidPairingDataException(string message) : base(message) { }
+        }
+
         private sealed class ConnectTimeoutException : IOException
         {
             public ConnectTimeoutException(string message, Exception innerException) : base(message, innerException) { }
@@ -909,6 +968,8 @@ namespace PhoneBox.WindowsPhone81
             Paired,
             Refused,
             PinMismatch,
+            CertificateValidationFailed,
+            InvalidPairingData,
             InvalidResponse,
             Unreachable,
             Failed
@@ -991,14 +1052,17 @@ namespace PhoneBox.WindowsPhone81
 
         public static string Memory(double? used, double? total)
         {
-            if (!used.HasValue || !total.HasValue) return "—";
+            if (!used.HasValue || !total.HasValue || used.Value < 0 || total.Value < 0 ||
+                Double.IsNaN(used.Value) || Double.IsInfinity(used.Value) ||
+                Double.IsNaN(total.Value) || Double.IsInfinity(total.Value)) return "—";
             return used.Value.ToString("0.0", CultureInfo.InvariantCulture) + " / " +
                 total.Value.ToString("0.0", CultureInfo.InvariantCulture) + " GB";
         }
 
         public static string Rate(double? bytesPerSecond)
         {
-            if (!bytesPerSecond.HasValue || bytesPerSecond.Value < 0) return "—";
+            if (!bytesPerSecond.HasValue || bytesPerSecond.Value < 0 || Double.IsNaN(bytesPerSecond.Value) ||
+                Double.IsInfinity(bytesPerSecond.Value)) return "—";
             double value = bytesPerSecond.Value;
             if (value >= 1024 * 1024) return (value / (1024 * 1024)).ToString("0.0", CultureInfo.InvariantCulture) + " MB/s";
             if (value >= 1024) return (value / 1024).ToString("0.0", CultureInfo.InvariantCulture) + " KB/s";

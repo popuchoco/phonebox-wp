@@ -14,9 +14,9 @@ Windows Phone 8.1 WinRT companion candidate for the PhoneBox desktop agent, with
 
 ## Build and device status
 
-Open `PhoneBox.WindowsPhone81.sln` with Visual Studio 2015 Update 3 and the Windows Phone 8.1 tools. The WinRT candidate has successfully built in Debug / Any CPU and produced `PhoneBox.WindowsPhone81/AppPackages/PhoneBox.WindowsPhone81_0.1.0.0_AnyCPU_Debug_Test/PhoneBox.WindowsPhone81_0.1.0.0_AnyCPU_Debug.appx`. The build reports one `CS4014` warning for an unawaited task call in `MainPage.xaml.cs:220`.
+Open `PhoneBox.WindowsPhone81.sln` with Visual Studio 2015 Update 3 and the Windows Phone 8.1 tools. The reliability M1/S1 source at local commit `8e5710356488f0848fdc9be2310f12dd5e1adfe0` successfully built in Debug / Any CPU. The M2/S2 source changes also built successfully in Debug / Any CPU on 2026-12-13, producing `PhoneBox.WindowsPhone81/AppPackages/PhoneBox.WindowsPhone81_0.1.0.0_AnyCPU_Debug_Test/PhoneBox.WindowsPhone81_0.1.0.0_AnyCPU_Debug.appx` with no compiler warnings.
 
-The app has **not been installed or exercised on a Lumia/emulator**. Pairing, live metrics, certificate-error behavior, lifecycle behavior, and live TLS security remain **NOT RUN**; a successful build does not establish PhoneBox interoperability or runtime behavior.
+The app has **not been installed or exercised on a Lumia/emulator**. Lumia installation, emulator installation, pairing, live metrics, certificate-error behavior, lifecycle behavior, and live TLS security remain **NOT RUN**; a successful build does not establish PhoneBox interoperability or runtime behavior.
 
 ## Upstream protocol reference
 

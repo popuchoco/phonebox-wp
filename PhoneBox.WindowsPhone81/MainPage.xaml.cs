@@ -13,9 +13,11 @@ namespace PhoneBox.WindowsPhone81
         private readonly PhoneBoxClient _client;
         private readonly DispatcherTimer _pollTimer;
         private PairingLink _pendingLink;
+        private PairingLink _activePairLink;
         private CancellationTokenSource _lifetime;
         private bool _pageActive;
         private bool _lifecycleSubscribed;
+        private bool _credentialsClearedSinceForeground;
         private long _uiGeneration;
         private long _refreshGeneration;
         private long _nextRefreshRequestId;
@@ -95,6 +97,7 @@ namespace PhoneBox.WindowsPhone81
 
             PairingLink link = _pendingLink;
             _pendingLink = null;
+            _activePairLink = link;
             // Re-pairing begins a new trust decision. Do not keep an old bearer token if this attempt fails.
             long pairUiGeneration = BeginRePair();
             CancellationToken pairToken = _lifetime.Token;
@@ -115,13 +118,19 @@ namespace PhoneBox.WindowsPhone81
                         PairingPanel.Visibility = Visibility.Collapsed;
                         ConnectionStateText.Text = _client.PcName + " · 已配對";
                         FeedbackText.Text = "安全配對完成，狀態每 3 秒更新。";
-                        StartPolling(pairUiGeneration);
+                        await StartPollingAsync(pairUiGeneration, pairToken);
                         break;
                     case PhoneBoxClient.PairResult.Refused:
                         ShowPairFailure("配對碼已失效、用過或輸入錯誤。請在桌機產生新的 QR 碼。");
                         break;
                     case PhoneBoxClient.PairResult.PinMismatch:
                         ShowPairFailure("憑證指紋不符；手機沒有傳送配對碼。請重新確認桌機與 QR 碼。");
+                        break;
+                    case PhoneBoxClient.PairResult.CertificateValidationFailed:
+                        ShowPairFailure("憑證驗證失敗；手機沒有傳送配對碼。請檢查手機時間與桌機憑證有效性。");
+                        break;
+                    case PhoneBoxClient.PairResult.InvalidPairingData:
+                        ShowPairFailure("配對連結的憑證指紋格式無效。請在桌機重新產生 QR 碼。");
                         break;
                     case PhoneBoxClient.PairResult.InvalidResponse:
                         ShowPairFailure("桌機回覆無法驗證，安全配對已中止。");
@@ -146,7 +155,7 @@ namespace PhoneBox.WindowsPhone81
             }
             finally
             {
-                link.ClearCode();
+                ClearActivePairLink(link);
                 if (IsCurrentPairContinuation(pairUiGeneration, pairToken))
                 {
                     ConfirmPairButton.IsEnabled = true;
@@ -231,17 +240,37 @@ namespace PhoneBox.WindowsPhone81
             }
         }
 
-        private void StartPolling()
+        private async void StartPolling()
         {
-            StartPolling(_uiGeneration);
+            EnsureLifetime();
+            long expectedUiGeneration = _uiGeneration;
+            CancellationToken expectedToken = _lifetime.Token;
+            try
+            {
+                await StartPollingAsync(expectedUiGeneration, expectedToken);
+            }
+            catch (OperationCanceledException)
+            {
+                // Lifecycle cancellation is expected and has already invalidated this continuation.
+            }
+            catch
+            {
+                if (IsCurrentPageContinuation(expectedUiGeneration, expectedToken))
+                {
+                    ConnectionStateText.Text = _client.IsPaired ? _client.PcName + " · 暫時無法連線" : "需要重新配對";
+                    FeedbackText.Text = _client.IsPaired
+                        ? "無法啟動狀態更新；請稍後重試。"
+                        : "安全連線已中止，請重新配對。";
+                }
+            }
         }
 
-        private void StartPolling(long expectedUiGeneration)
+        private async Task StartPollingAsync(long expectedUiGeneration, CancellationToken expectedToken)
         {
-            if (!_pageActive || !_client.IsPaired || _uiGeneration != expectedUiGeneration) return;
-            EnsureLifetime();
+            if (!IsCurrentPageContinuation(expectedUiGeneration, expectedToken) || !_client.IsPaired) return;
+            await RefreshAsync();
+            if (!IsCurrentPageContinuation(expectedUiGeneration, expectedToken) || !_client.IsPaired) return;
             _pollTimer.Start();
-            RefreshAsync();
         }
 
         private void Render(PcMetrics metrics)
@@ -335,6 +364,12 @@ namespace PhoneBox.WindowsPhone81
             return _pageActive && _uiGeneration == uiGeneration && !token.IsCancellationRequested;
         }
 
+        private bool IsCurrentPageContinuation(long uiGeneration, CancellationToken token)
+        {
+            return _pageActive && _uiGeneration == uiGeneration && !token.IsCancellationRequested &&
+                _lifetime != null && _lifetime.Token == token;
+        }
+
         private bool IsCurrentRefreshContinuation(long uiGeneration, long refreshGeneration, long requestId,
             CancellationToken token)
         {
@@ -344,21 +379,25 @@ namespace PhoneBox.WindowsPhone81
 
         private void App_SecurityStateResetRequested(object sender, EventArgs e)
         {
-            StopAndClear("應用程式進入背景時已清除安全連線資料，返回後需重新配對。");
+            _credentialsClearedSinceForeground |= StopAndClear("應用程式進入背景時已清除安全連線資料，返回後需重新配對。");
         }
 
         private void Window_VisibilityChanged(object sender, VisibilityChangedEventArgs e)
         {
             if (!e.Visible)
             {
-                StopAndClear("應用程式失去前景時已清除安全連線資料，返回後需重新配對。");
+                _credentialsClearedSinceForeground |= StopAndClear("應用程式失去前景時已清除安全連線資料，返回後需重新配對。");
                 return;
             }
 
             _pageActive = true;
             EnsureLifetime();
-            ConnectionStateText.Text = "需要重新配對";
-            FeedbackText.Text = "背景期間的連線權杖已清除。";
+            bool credentialsWereCleared = _credentialsClearedSinceForeground;
+            _credentialsClearedSinceForeground = false;
+            ConnectionStateText.Text = credentialsWereCleared ? "需要重新配對" : "尚未配對";
+            FeedbackText.Text = credentialsWereCleared
+                ? "背景期間的配對憑證已清除。"
+                : "尚未配對 PhoneBox 桌機代理。";
             SetUnpairedMetrics();
         }
 
@@ -378,24 +417,53 @@ namespace PhoneBox.WindowsPhone81
             _lifecycleSubscribed = false;
         }
 
-        private void StopAndClear(string message)
+        private bool StopAndClear(string message)
         {
+            bool hadCredentials = _client.IsPaired ||
+                (_pendingLink != null && !String.IsNullOrEmpty(_pendingLink.Code)) ||
+                (_activePairLink != null && !String.IsNullOrEmpty(_activePairLink.Code));
             _pageActive = false;
             _pollTimer.Stop();
             InvalidateAsyncUi();
             CancelLifetime();
             _client.Clear();
             ClearPendingLink();
-            PairingUriTextBox.Text = String.Empty;
+            ClearActivePairLink(null);
+            ResetPairingUi();
             SetUnpairedMetrics();
-            ConnectionStateText.Text = "需要重新配對";
-            FeedbackText.Text = message;
+            ConnectionStateText.Text = hadCredentials ? "需要重新配對" : "尚未配對";
+            FeedbackText.Text = hadCredentials ? message : "尚未配對 PhoneBox 桌機代理。";
+            return hadCredentials;
         }
 
         private void ClearPendingLink()
         {
             if (_pendingLink != null) _pendingLink.ClearCode();
             _pendingLink = null;
+        }
+
+        private void ClearActivePairLink(PairingLink expectedLink)
+        {
+            if (expectedLink != null && !Object.ReferenceEquals(_activePairLink, expectedLink))
+            {
+                expectedLink.ClearCode();
+                return;
+            }
+            if (_activePairLink != null) _activePairLink.ClearCode();
+            _activePairLink = null;
+        }
+
+        private void ResetPairingUi()
+        {
+            PairingUriTextBox.Text = String.Empty;
+            PairingPanel.Visibility = Visibility.Collapsed;
+            PairConfirmationText.Text = String.Empty;
+            PairConfirmationText.Visibility = Visibility.Collapsed;
+            ConfirmPairButton.Visibility = Visibility.Collapsed;
+            ConfirmPairButton.IsEnabled = true;
+            ReadPairingLinkButton.IsEnabled = true;
+            CancelPairButton.IsEnabled = true;
+            PairButton.IsEnabled = true;
         }
     }
 }

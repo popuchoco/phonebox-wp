@@ -34,7 +34,10 @@ namespace PhoneBox.WindowsPhone81
 
         public static PairingLink Parse(string text)
         {
-            if (String.IsNullOrWhiteSpace(text) || text.Length > 4096)
+            if (String.IsNullOrWhiteSpace(text))
+                throw new FormatException("配對連結為空白或超過長度限制。");
+            text = text.Trim();
+            if (text.Length > 4096)
                 throw new FormatException("配對連結為空白或超過長度限制。");
 
             string payload;
