@@ -390,6 +390,8 @@ namespace PhoneBox.WindowsPhone81
                 return;
             }
 
+            if (_pageActive && _client.IsPaired) return;
+
             _pageActive = true;
             EnsureLifetime();
             bool credentialsWereCleared = _credentialsClearedSinceForeground;
