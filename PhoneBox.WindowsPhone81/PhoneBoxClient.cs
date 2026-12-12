@@ -1,0 +1,762 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Runtime.Serialization;
+using System.Runtime.Serialization.Json;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Runtime.InteropServices.WindowsRuntime;
+using Windows.Networking;
+using Windows.Networking.Sockets;
+using Windows.Security.Cryptography;
+using Windows.Security.Cryptography.Certificates;
+using Windows.Security.Cryptography.Core;
+using Windows.Storage;
+using Windows.Storage.Streams;
+
+namespace PhoneBox.WindowsPhone81
+{
+    internal sealed class PhoneBoxClient
+    {
+        private const int ConnectTimeoutMs = 3000;
+        private const int WriteTimeoutMs = 3000;
+        private const int ReadTimeoutMs = 8000;
+        private const int MaxHeaderBytes = 16 * 1024;
+        private const int MaxBodyBytes = 256 * 1024;
+        private const string DeviceModel = "Windows Phone 8.1";
+
+        private string _token;
+        private string _fingerprint;
+        private string _pc;
+        private string[] _hosts;
+        private int _port;
+        private readonly string _deviceId;
+
+        public PhoneBoxClient()
+        {
+            _deviceId = PhoneBoxIdentity.GetDeviceId();
+        }
+
+        public bool IsPaired { get { return !String.IsNullOrEmpty(_token); } }
+        public string PcName { get { return _pc; } }
+
+        public async Task<PairResult> PairAsync(PairingLink link, CancellationToken cancellationToken)
+        {
+            // A new claim is a new trust decision. Never let an earlier token survive any outcome.
+            Clear();
+            try
+            {
+                Exception lastError = null;
+                bool sawPinMismatch = false;
+                for (int i = 0; i < link.Hosts.Count; i++)
+                {
+                    StreamSocket socket = new StreamSocket();
+                    try
+                    {
+                        try
+                        {
+                            await ConnectPinnedAsync(socket, link.Hosts[i], link.Port, link.Fingerprint, cancellationToken);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            socket.Dispose();
+                            throw;
+                        }
+                        catch (PinMismatchException)
+                        {
+                            sawPinMismatch = true;
+                            Clear();
+                            socket.Dispose();
+                            continue;
+                        }
+                        catch (Exception ex)
+                        {
+                            lastError = ex;
+                            socket.Dispose();
+                            continue;
+                        }
+
+                        // The one-time code is sent exactly once, and only after this socket's leaf certificate matches.
+                        HttpReply reply = await SendRequestAsync(socket,
+                            BuildClaimRequest(link, link.Hosts[i]), cancellationToken);
+                        if (reply.Status == 403)
+                        {
+                            Clear();
+                            return PairResult.Refused;
+                        }
+                        if (reply.Status != 200)
+                        {
+                            Clear();
+                            return PairResult.Failed;
+                        }
+
+                        ClaimResponse claim;
+                        try
+                        {
+                            claim = Deserialize<ClaimResponse>(reply.Body);
+                            ValidateClaim(claim, link.Fingerprint);
+                        }
+                        catch
+                        {
+                            Clear();
+                            return PairResult.InvalidResponse;
+                        }
+
+                        _pc = link.Pc;
+                        _fingerprint = link.Fingerprint;
+                        _hosts = claim.Hosts;
+                        _port = claim.Port;
+                        _token = claim.Token;
+                        return PairResult.Paired;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        Clear();
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        // Never repeat a claim POST after it may have reached the agent.
+                        lastError = ex;
+                        Clear();
+                        return PairResult.Failed;
+                    }
+                    finally
+                    {
+                        socket.Dispose();
+                    }
+                }
+
+                if (sawPinMismatch)
+                {
+                    Clear();
+                    return PairResult.PinMismatch;
+                }
+                Clear();
+                return lastError == null ? PairResult.Unreachable : PairResult.Unreachable;
+            }
+            finally
+            {
+                link.ClearCode();
+            }
+        }
+
+        public async Task<PcMetrics> ReadStateAsync(CancellationToken cancellationToken)
+        {
+            if (!IsPaired)
+                throw new InvalidOperationException("尚未配對。");
+
+            Exception lastError = null;
+            for (int i = 0; i < _hosts.Length; i++)
+            {
+                StreamSocket socket = new StreamSocket();
+                try
+                {
+                    try
+                    {
+                        await ConnectPinnedAsync(socket, _hosts[i], _port, _fingerprint, cancellationToken);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (PinMismatchException)
+                    {
+                        Clear();
+                        throw;
+                    }
+
+                    byte[] request;
+                    HttpReply reply;
+                    try
+                    {
+                        // Construct the bearer-bearing HTTP bytes only after this exact socket is pinned.
+                        request = BuildStateRequest(_hosts[i]);
+                        reply = await SendRequestAsync(socket, request, cancellationToken);
+                    }
+                    catch
+                    {
+                        Clear();
+                        throw;
+                    }
+                    if (reply.Status != 200)
+                    {
+                        Clear();
+                        throw new InvalidDataException("桌機代理拒絕了狀態讀取。");
+                    }
+
+                    StateResponse state;
+                    try
+                    {
+                        state = Deserialize<StateResponse>(reply.Body);
+                        if (state == null || state.Pc == null)
+                            throw new SerializationException("狀態資料缺少 pc 欄位。");
+                    }
+                    catch
+                    {
+                        Clear();
+                        throw new InvalidDataException("桌機代理回傳的狀態資料格式錯誤。");
+                    }
+                    return state.Pc;
+                }
+                catch (PinMismatchException)
+                {
+                    throw;
+                }
+                catch (InvalidDataException)
+                {
+                    throw;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    lastError = ex;
+                }
+                finally
+                {
+                    socket.Dispose();
+                }
+            }
+
+            if (lastError != null) throw new IOException("無法連線至已配對的電腦。", lastError);
+            throw new IOException("無法連線至已配對的電腦。");
+        }
+
+        public void Clear()
+        {
+            _token = null;
+            _fingerprint = null;
+            _pc = null;
+            _hosts = null;
+            _port = 0;
+        }
+
+        private async Task ConnectPinnedAsync(StreamSocket socket, string host, int port, string expectedFingerprint,
+            CancellationToken cancellationToken)
+        {
+            byte[] expected = ParseFingerprint(expectedFingerprint);
+            socket.Control.IgnorableServerCertificateErrors.Add(ChainValidationResult.Untrusted);
+            socket.Control.IgnorableServerCertificateErrors.Add(ChainValidationResult.InvalidName);
+            socket.Control.IgnorableServerCertificateErrors.Add(ChainValidationResult.IncompleteChain);
+
+            using (CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+            {
+                timeout.CancelAfter(ConnectTimeoutMs);
+                try
+                {
+                    await socket.ConnectAsync(new HostName(host), port.ToString(CultureInfo.InvariantCulture),
+                        SocketProtectionLevel.Tls12).AsTask(timeout.Token);
+                }
+                catch
+                {
+                    try
+                    {
+                        if (socket.Information.ServerCertificateErrors.Count > 0)
+                            throw new PinMismatchException("TLS 憑證驗證失敗。");
+                    }
+                    catch (PinMismatchException) { throw; }
+                    catch { }
+                    throw;
+                }
+            }
+
+            IReadOnlyList<ChainValidationResult> errors = socket.Information.ServerCertificateErrors;
+            for (int i = 0; i < errors.Count; i++)
+            {
+                ChainValidationResult error = errors[i];
+                if (error != ChainValidationResult.Success &&
+                    error != ChainValidationResult.Untrusted &&
+                    error != ChainValidationResult.InvalidName &&
+                    error != ChainValidationResult.IncompleteChain)
+                    throw new PinMismatchException("TLS 憑證驗證失敗。");
+            }
+
+            Certificate certificate = socket.Information.ServerCertificate;
+            if (certificate == null)
+                throw new PinMismatchException("TLS 連線未提供伺服器憑證。");
+
+            byte[] actual = Sha256(certificate.GetCertificateBlob());
+            if (!FixedTimeEquals(actual, expected))
+                throw new PinMismatchException("伺服器憑證指紋不符。");
+        }
+
+        private static byte[] Sha256(IBuffer data)
+        {
+            HashAlgorithmProvider provider = HashAlgorithmProvider.OpenAlgorithm(HashAlgorithmNames.Sha256);
+            IBuffer digest = provider.HashData(data);
+            byte[] result = new byte[(int)digest.Length];
+            using (DataReader reader = DataReader.FromBuffer(digest))
+                reader.ReadBytes(result);
+            return result;
+        }
+
+        private static byte[] ParseFingerprint(string fingerprint)
+        {
+            if (fingerprint == null || fingerprint.Length != 64)
+                throw new PinMismatchException("憑證指紋長度錯誤。");
+            byte[] result = new byte[32];
+            for (int i = 0; i < result.Length; i++)
+            {
+                int high = HexValue(fingerprint[i * 2]);
+                int low = HexValue(fingerprint[(i * 2) + 1]);
+                if (high < 0 || low < 0)
+                    throw new PinMismatchException("憑證指紋格式錯誤。");
+                result[i] = (byte)((high << 4) | low);
+            }
+            return result;
+        }
+
+        private static int HexValue(char value)
+        {
+            if (value >= '0' && value <= '9') return value - '0';
+            if (value >= 'a' && value <= 'f') return value - 'a' + 10;
+            if (value >= 'A' && value <= 'F') return value - 'A' + 10;
+            return -1;
+        }
+
+        private static bool FixedTimeEquals(byte[] first, byte[] second)
+        {
+            if (first == null || second == null || first.Length != second.Length) return false;
+            int difference = 0;
+            for (int i = 0; i < first.Length; i++) difference |= first[i] ^ second[i];
+            return difference == 0;
+        }
+
+        private byte[] BuildClaimRequest(PairingLink link, string host)
+        {
+            string body = "{\"code\":\"" + link.Code + "\"}";
+            byte[] bodyBytes = Encoding.UTF8.GetBytes(body);
+            string headers = "POST /api/pair/claim HTTP/1.1\r\n" +
+                "Host: " + host + ":" + link.Port.ToString(CultureInfo.InvariantCulture) + "\r\n" +
+                "Content-Type: application/json\r\n" +
+                "Content-Length: " + bodyBytes.Length.ToString(CultureInfo.InvariantCulture) + "\r\n" +
+                "X-PhoneBox-Model: " + DeviceModel + "\r\n" +
+                "Connection: close\r\n" +
+                "Accept: application/json\r\n\r\n";
+            byte[] headerBytes = EncodeAsciiHeaders(headers);
+            byte[] result = new byte[headerBytes.Length + bodyBytes.Length];
+            System.Buffer.BlockCopy(headerBytes, 0, result, 0, headerBytes.Length);
+            System.Buffer.BlockCopy(bodyBytes, 0, result, headerBytes.Length, bodyBytes.Length);
+            return result;
+        }
+
+        private byte[] BuildStateRequest(string host)
+        {
+            string headers = "GET /api/state HTTP/1.1\r\n" +
+                "Host: " + host + ":" + _port.ToString(CultureInfo.InvariantCulture) + "\r\n" +
+                "Authorization: Bearer " + _token + "\r\n" +
+                "X-PhoneBox-Device: " + _deviceId + "\r\n" +
+                "X-PhoneBox-Model: " + DeviceModel + "\r\n" +
+                "Connection: close\r\n" +
+                "Accept: application/json\r\n\r\n";
+            return EncodeAsciiHeaders(headers);
+        }
+
+        private static byte[] EncodeAsciiHeaders(string headers)
+        {
+            if (headers == null || headers.Length > MaxHeaderBytes)
+                throw new InvalidDataException("HTTP 標頭超過 16 KiB 限制。");
+
+            byte[] bytes = new byte[headers.Length];
+            for (int i = 0; i < headers.Length; i++)
+            {
+                char value = headers[i];
+                if (value > 0x7f)
+                    throw new InvalidDataException("HTTP 標頭必須是 ASCII。");
+                bytes[i] = (byte)value;
+            }
+            return bytes;
+        }
+
+        private static async Task<HttpReply> SendRequestAsync(StreamSocket socket, byte[] request, CancellationToken cancellationToken)
+        {
+            using (CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+            {
+                timeout.CancelAfter(WriteTimeoutMs);
+                using (DataWriter writer = new DataWriter(socket.OutputStream))
+                {
+                    writer.WriteBytes(request);
+                    await writer.StoreAsync().AsTask(timeout.Token);
+                    await writer.FlushAsync().AsTask(timeout.Token);
+                    writer.DetachStream();
+                }
+            }
+
+            using (CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+            {
+                timeout.CancelAfter(ReadTimeoutMs);
+                using (SocketByteReader reader = new SocketByteReader(socket.InputStream))
+                    return await ReadResponseAsync(reader, timeout.Token);
+            }
+        }
+
+        private static async Task<HttpReply> ReadResponseAsync(SocketByteReader reader, CancellationToken cancellationToken)
+        {
+            int headerBytes = 0;
+            string statusLine = await reader.ReadLineAsync(8192, cancellationToken);
+            headerBytes += statusLine.Length + 2;
+            string[] statusParts = statusLine.Split(new[] { ' ' }, 3, StringSplitOptions.RemoveEmptyEntries);
+            int status;
+            if (statusParts.Length < 2 || statusParts[0] != "HTTP/1.1" ||
+                !Int32.TryParse(statusParts[1], NumberStyles.None, CultureInfo.InvariantCulture, out status))
+                throw new InvalidDataException("HTTP 狀態列格式錯誤。");
+
+            Dictionary<string, string> headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            while (true)
+            {
+                string line = await reader.ReadLineAsync(8192, cancellationToken);
+                headerBytes += line.Length + 2;
+                if (headerBytes > MaxHeaderBytes)
+                    throw new InvalidDataException("HTTP 標頭超過大小限制。");
+                if (line.Length == 0) break;
+                if (line[0] == ' ' || line[0] == '\t')
+                    throw new InvalidDataException("不接受折疊式 HTTP 標頭。");
+                int colon = line.IndexOf(':');
+                if (colon <= 0) throw new InvalidDataException("HTTP 標頭格式錯誤。");
+                string name = line.Substring(0, colon);
+                string value = line.Substring(colon + 1).Trim();
+                if (!IsHeaderName(name) || HasHeaderControl(value) || headers.ContainsKey(name))
+                    throw new InvalidDataException("HTTP 標頭無效或重複。");
+                headers.Add(name, value);
+            }
+
+            if (status != 200 && status != 403)
+                return new HttpReply(status, new byte[0]);
+            if (status == 403)
+                return new HttpReply(status, new byte[0]);
+
+            string contentType;
+            if (!headers.TryGetValue("Content-Type", out contentType) || !IsJsonContentType(contentType))
+                throw new InvalidDataException("HTTP 回應不是 JSON。");
+            string contentEncoding;
+            if (headers.TryGetValue("Content-Encoding", out contentEncoding) &&
+                !String.Equals(contentEncoding, "identity", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("不支援壓縮的 HTTP 回應。");
+
+            string transferEncoding, lengthText, connection;
+            bool hasTransfer = headers.TryGetValue("Transfer-Encoding", out transferEncoding);
+            bool hasLength = headers.TryGetValue("Content-Length", out lengthText);
+            headers.TryGetValue("Connection", out connection);
+            if (hasTransfer && hasLength)
+                throw new InvalidDataException("HTTP 回應同時指定長度與傳輸編碼。");
+
+            byte[] body;
+            if (hasTransfer)
+            {
+                if (!String.Equals(transferEncoding, "chunked", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("不支援的 HTTP 傳輸編碼。");
+                body = await ReadChunkedBodyAsync(reader, cancellationToken);
+            }
+            else if (hasLength)
+            {
+                int length;
+                if (!Int32.TryParse(lengthText, NumberStyles.None, CultureInfo.InvariantCulture, out length) ||
+                    length < 1 || length > MaxBodyBytes)
+                    throw new InvalidDataException("HTTP 回應長度超出限制。");
+                body = await reader.ReadExactlyAsync(length, cancellationToken);
+            }
+            else
+            {
+                if (!HasConnectionClose(connection))
+                    throw new InvalidDataException("HTTP 回應缺少明確的結束方式。");
+                body = await reader.ReadToEndAsync(MaxBodyBytes, cancellationToken);
+                if (body.Length == 0) throw new InvalidDataException("HTTP 回應本文為空。");
+            }
+            if (body.Length == 0 || body.Length > MaxBodyBytes)
+                throw new InvalidDataException("HTTP 回應本文大小錯誤。");
+            return new HttpReply(status, body);
+        }
+
+        private static async Task<byte[]> ReadChunkedBodyAsync(SocketByteReader reader, CancellationToken cancellationToken)
+        {
+            using (MemoryStream body = new MemoryStream())
+            {
+                while (true)
+                {
+                    string sizeLine = await reader.ReadLineAsync(128, cancellationToken);
+                    if (sizeLine.Length == 0 || sizeLine.IndexOf(';') >= 0)
+                        throw new InvalidDataException("HTTP 區塊長度格式錯誤。");
+                    int size;
+                    if (!Int32.TryParse(sizeLine, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out size) || size < 0)
+                        throw new InvalidDataException("HTTP 區塊長度格式錯誤。");
+                    if (size == 0)
+                    {
+                        string trailer = await reader.ReadLineAsync(8192, cancellationToken);
+                        if (trailer.Length != 0)
+                            throw new InvalidDataException("不支援 HTTP 區塊尾標頭。");
+                        return body.ToArray();
+                    }
+                    if (body.Length + size > MaxBodyBytes)
+                        throw new InvalidDataException("HTTP 回應本文超過大小限制。");
+                    byte[] chunk = await reader.ReadExactlyAsync(size, cancellationToken);
+                    body.Write(chunk, 0, chunk.Length);
+                    if (await reader.ReadByteAsync(cancellationToken) != 13 || await reader.ReadByteAsync(cancellationToken) != 10)
+                        throw new InvalidDataException("HTTP 區塊結尾格式錯誤。");
+                }
+            }
+        }
+
+        private static bool IsHeaderName(string name)
+        {
+            for (int i = 0; i < name.Length; i++)
+            {
+                char c = name[i];
+                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                      "!#$%&'*+-.^_`|~".IndexOf(c) >= 0)) return false;
+            }
+            return true;
+        }
+
+        private static bool HasHeaderControl(string value)
+        {
+            for (int i = 0; i < value.Length; i++)
+                if ((value[i] < 32 && value[i] != '\t') || value[i] > 126) return true;
+            return false;
+        }
+
+        private static bool IsJsonContentType(string contentType)
+        {
+            string mediaType = contentType.Split(';')[0].Trim();
+            return String.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase) ||
+                (mediaType.StartsWith("application/", StringComparison.OrdinalIgnoreCase) &&
+                 mediaType.EndsWith("+json", StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static bool HasConnectionClose(string connection)
+        {
+            if (connection == null) return false;
+            string[] tokens = connection.Split(',');
+            for (int i = 0; i < tokens.Length; i++)
+                if (String.Equals(tokens[i].Trim(), "close", StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        private static T Deserialize<T>(byte[] body)
+        {
+            DataContractJsonSerializer serializer = new DataContractJsonSerializer(typeof(T));
+            using (MemoryStream stream = new MemoryStream(body))
+                return (T)serializer.ReadObject(stream);
+        }
+
+        private static void ValidateClaim(ClaimResponse claim, string expectedFingerprint)
+        {
+            if (claim == null || !claim.Enabled || String.IsNullOrEmpty(claim.Token) || claim.Token.Length > 512 ||
+                !IsPrintableToken(claim.Token) || String.IsNullOrEmpty(claim.Fingerprint) ||
+                !String.Equals(claim.Fingerprint, expectedFingerprint, StringComparison.OrdinalIgnoreCase) ||
+                claim.Port < 1 || claim.Port > 65535 || claim.Hosts == null || claim.Hosts.Length < 1 || claim.Hosts.Length > 8)
+                throw new SerializationException("配對回應欄位無效。");
+            for (int i = 0; i < claim.Hosts.Length; i++)
+                if (!PairingLink.IsAllowedHost(claim.Hosts[i])) throw new SerializationException("配對回應含有不支援的主機位址。");
+        }
+
+        private static bool IsPrintableToken(string token)
+        {
+            for (int i = 0; i < token.Length; i++)
+                if (token[i] < 33 || token[i] > 126) return false;
+            return true;
+        }
+
+        private sealed class HttpReply
+        {
+            public HttpReply(int status, byte[] body) { Status = status; Body = body; }
+            public int Status { get; private set; }
+            public byte[] Body { get; private set; }
+        }
+
+        private sealed class PinMismatchException : IOException
+        {
+            public PinMismatchException(string message) : base(message) { }
+        }
+
+        internal enum PairResult
+        {
+            Paired,
+            Refused,
+            PinMismatch,
+            InvalidResponse,
+            Unreachable,
+            Failed
+        }
+
+        [DataContract]
+        private sealed class ClaimResponse
+        {
+            [DataMember(Name = "enabled")] public bool Enabled { get; set; }
+            [DataMember(Name = "pc")] public string Pc { get; set; }
+            [DataMember(Name = "port")] public int Port { get; set; }
+            [DataMember(Name = "token")] public string Token { get; set; }
+            [DataMember(Name = "fingerprint")] public string Fingerprint { get; set; }
+            [DataMember(Name = "hosts")] public string[] Hosts { get; set; }
+            [DataMember(Name = "macs")] public string[] Macs { get; set; }
+        }
+
+        [DataContract]
+        private sealed class StateResponse
+        {
+            [DataMember(Name = "pc")] public PcMetrics Pc { get; set; }
+        }
+
+        private static readonly string DeviceIdSetting = "PhoneBox.DeviceId";
+
+        private static class PhoneBoxIdentity
+        {
+            public static string GetDeviceId()
+            {
+                var settings = ApplicationData.Current.LocalSettings.Values;
+                object value;
+                string id = settings.TryGetValue(DeviceIdSetting, out value) ? value as string : null;
+                if (IsValidDeviceId(id)) return id;
+                IBuffer randomBuffer = CryptographicBuffer.GenerateRandom(6);
+                byte[] bytes;
+                CryptographicBuffer.CopyToByteArray(randomBuffer, out bytes);
+                id = BitConverter.ToString(bytes).Replace("-", String.Empty).ToLowerInvariant();
+                settings[DeviceIdSetting] = id;
+                return id;
+            }
+
+            private static bool IsValidDeviceId(string id)
+            {
+                if (id == null || id.Length != 12) return false;
+                for (int i = 0; i < id.Length; i++)
+                    if (!((id[i] >= '0' && id[i] <= '9') || (id[i] >= 'a' && id[i] <= 'f'))) return false;
+                return true;
+            }
+        }
+    }
+
+    [DataContract]
+    internal sealed class PcMetrics
+    {
+        [DataMember(Name = "cpu")] public double? Cpu { get; set; }
+        [DataMember(Name = "cpuName")] public string CpuName { get; set; }
+        [DataMember(Name = "ramUsedGb")] public double? RamUsedGb { get; set; }
+        [DataMember(Name = "ramTotalGb")] public double? RamTotalGb { get; set; }
+        [DataMember(Name = "gpu")] public GpuMetrics Gpu { get; set; }
+        [DataMember(Name = "netDownBps")] public double? NetDownBps { get; set; }
+        [DataMember(Name = "netUpBps")] public double? NetUpBps { get; set; }
+    }
+
+    [DataContract]
+    internal sealed class GpuMetrics
+    {
+        [DataMember(Name = "name")] public string Name { get; set; }
+        [DataMember(Name = "util")] public double? Util { get; set; }
+        [DataMember(Name = "temp")] public double? Temp { get; set; }
+    }
+
+    internal static class PhoneBoxFormats
+    {
+        public static string Number(double? value, string suffix)
+        {
+            return value.HasValue && !Double.IsNaN(value.Value) && !Double.IsInfinity(value.Value)
+                ? Math.Round(value.Value).ToString("0", CultureInfo.InvariantCulture) + suffix
+                : "—";
+        }
+
+        public static string Memory(double? used, double? total)
+        {
+            if (!used.HasValue || !total.HasValue) return "—";
+            return used.Value.ToString("0.0", CultureInfo.InvariantCulture) + " / " +
+                total.Value.ToString("0.0", CultureInfo.InvariantCulture) + " GB";
+        }
+
+        public static string Rate(double? bytesPerSecond)
+        {
+            if (!bytesPerSecond.HasValue || bytesPerSecond.Value < 0) return "—";
+            double value = bytesPerSecond.Value;
+            if (value >= 1024 * 1024) return (value / (1024 * 1024)).ToString("0.0", CultureInfo.InvariantCulture) + " MB/s";
+            if (value >= 1024) return (value / 1024).ToString("0.0", CultureInfo.InvariantCulture) + " KB/s";
+            return value.ToString("0", CultureInfo.InvariantCulture) + " B/s";
+        }
+    }
+
+    internal sealed class SocketByteReader : IDisposable
+    {
+        private readonly DataReader _reader;
+        private byte[] _buffer = new byte[0];
+        private int _offset;
+        private bool _eof;
+
+        public SocketByteReader(IInputStream stream)
+        {
+            _reader = new DataReader(stream);
+            _reader.InputStreamOptions = InputStreamOptions.Partial;
+        }
+
+        public async Task<int> ReadByteAsync(CancellationToken cancellationToken)
+        {
+            if (_offset >= _buffer.Length)
+            {
+                if (_eof) return -1;
+                uint loaded = await _reader.LoadAsync(4096).AsTask(cancellationToken);
+                if (loaded == 0)
+                {
+                    _eof = true;
+                    return -1;
+                }
+                _buffer = new byte[(int)loaded];
+                _reader.ReadBytes(_buffer);
+                _offset = 0;
+            }
+            return _buffer[_offset++];
+        }
+
+        public async Task<string> ReadLineAsync(int maxBytes, CancellationToken cancellationToken)
+        {
+            StringBuilder line = new StringBuilder();
+            while (line.Length <= maxBytes)
+            {
+                int value = await ReadByteAsync(cancellationToken);
+                if (value < 0) throw new EndOfStreamException("HTTP 回應提前結束。");
+                if (value == 13)
+                {
+                    if (await ReadByteAsync(cancellationToken) != 10)
+                        throw new InvalidDataException("HTTP 行結尾格式錯誤。");
+                    return line.ToString();
+                }
+                if (value == 10 || value == 0 || value > 127)
+                    throw new InvalidDataException("HTTP 行含有無效字元。");
+                line.Append((char)value);
+            }
+            throw new InvalidDataException("HTTP 行超過長度限制。");
+        }
+
+        public async Task<byte[]> ReadExactlyAsync(int length, CancellationToken cancellationToken)
+        {
+            byte[] result = new byte[length];
+            for (int i = 0; i < length; i++)
+            {
+                int value = await ReadByteAsync(cancellationToken);
+                if (value < 0) throw new EndOfStreamException("HTTP 本文未完整傳送。");
+                result[i] = (byte)value;
+            }
+            return result;
+        }
+
+        public async Task<byte[]> ReadToEndAsync(int maxLength, CancellationToken cancellationToken)
+        {
+            using (MemoryStream output = new MemoryStream())
+            {
+                int value;
+                while ((value = await ReadByteAsync(cancellationToken)) >= 0)
+                {
+                    if (output.Length >= maxLength)
+                        throw new InvalidDataException("HTTP 本文超過大小限制。");
+                    output.WriteByte((byte)value);
+                }
+                return output.ToArray();
+            }
+        }
+
+        public void Dispose()
+        {
+            _reader.DetachStream();
+            _reader.Dispose();
+        }
+    }
+}

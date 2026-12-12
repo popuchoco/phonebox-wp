@@ -1,0 +1,8 @@
+Bin/
+obj/
+AppPackages/
+*.user
+*.suo
+*.cache
+*.xap
+.codex-baseline-before-s1/

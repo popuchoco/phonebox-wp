@@ -1,0 +1,10 @@
+<Application x:Class="PhoneBox.WindowsPhone81.App"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <Application.Resources>
+    <SolidColorBrush x:Key="PhoneBoxAccentBrush" Color="#FF28D7C0" />
+    <SolidColorBrush x:Key="PhoneBoxPageBrush" Color="#FF0B1118" />
+    <SolidColorBrush x:Key="PhoneBoxTileBrush" Color="#FF17222D" />
+    <SolidColorBrush x:Key="PhoneBoxSubtleBrush" Color="#FF9AA9B5" />
+  </Application.Resources>
+</Application>

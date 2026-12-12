@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/2010/manifest"
+    xmlns:m3="http://schemas.microsoft.com/appx/2014/manifest"
+    xmlns:mp="http://schemas.microsoft.com/appx/2014/phone/manifest">
+  <Identity Name="d69d9a10-c934-43b3-a6cd-956e243065d6" Publisher="CN=popuchoco" Version="0.1.0.0" />
+  <mp:PhoneIdentity PhoneProductId="D69D9A10-C934-43B3-A6CD-956E243065D6"
+      PhonePublisherId="9C1605DD-FF9C-48C8-A98C-A32E21BE2FC5" />
+  <Properties>
+    <DisplayName>PhoneBox WP</DisplayName>
+    <PublisherDisplayName>popuchoco</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+  <Prerequisites>
+    <OSMinVersion>6.3.1</OSMinVersion>
+    <OSMaxVersionTested>6.3.1</OSMaxVersionTested>
+  </Prerequisites>
+  <Resources>
+    <Resource Language="zh-TW" />
+  </Resources>
+  <Applications>
+    <Application Id="App" Executable="$targetnametoken$.exe" EntryPoint="PhoneBox.WindowsPhone81.App">
+      <m3:VisualElements DisplayName="PhoneBox WP"
+          Square150x150Logo="Assets\Tiles\TileMedium.png"
+          Square44x44Logo="Assets\SmallLogo.png"
+          Description="PhoneBox read-only PC status dashboard"
+          ForegroundText="light" BackgroundColor="#17222D">
+        <m3:DefaultTile Wide310x150Logo="Assets\Tiles\TileWide.png"
+            Square71x71Logo="Assets\Tiles\TileSmall.png" />
+      </m3:VisualElements>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <Capability Name="internetClientServer" />
+  </Capabilities>
+</Package>
