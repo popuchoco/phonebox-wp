@@ -15,8 +15,11 @@ namespace PhoneBox.WindowsPhone81
         private PairingLink _pendingLink;
         private CancellationTokenSource _lifetime;
         private bool _pageActive;
-        private bool _polling;
         private bool _lifecycleSubscribed;
+        private long _uiGeneration;
+        private long _refreshGeneration;
+        private long _nextRefreshRequestId;
+        private long _activeRefreshRequestId;
 
         public MainPage()
         {
@@ -93,7 +96,8 @@ namespace PhoneBox.WindowsPhone81
             PairingLink link = _pendingLink;
             _pendingLink = null;
             // Re-pairing begins a new trust decision. Do not keep an old bearer token if this attempt fails.
-            _client.Clear();
+            long pairUiGeneration = BeginRePair();
+            CancellationToken pairToken = _lifetime.Token;
             SetUnpairedMetrics();
             ConfirmPairButton.IsEnabled = false;
             ReadPairingLinkButton.IsEnabled = false;
@@ -103,15 +107,15 @@ namespace PhoneBox.WindowsPhone81
             ConnectionStateText.Text = "正在安全連線";
             try
             {
-                PhoneBoxClient.PairResult result = await _client.PairAsync(link, CurrentToken());
-                if (!_pageActive) return;
+                PhoneBoxClient.PairResult result = await _client.PairAsync(link, pairToken);
+                if (!IsCurrentPairContinuation(pairUiGeneration, pairToken)) return;
                 switch (result)
                 {
                     case PhoneBoxClient.PairResult.Paired:
                         PairingPanel.Visibility = Visibility.Collapsed;
                         ConnectionStateText.Text = _client.PcName + " · 已配對";
                         FeedbackText.Text = "安全配對完成，狀態每 3 秒更新。";
-                        StartPolling();
+                        StartPolling(pairUiGeneration);
                         break;
                     case PhoneBoxClient.PairResult.Refused:
                         ShowPairFailure("配對碼已失效、用過或輸入錯誤。請在桌機產生新的 QR 碼。");
@@ -132,19 +136,24 @@ namespace PhoneBox.WindowsPhone81
             }
             catch (OperationCanceledException)
             {
-                if (_pageActive) ShowPairFailure("連線已取消。請重新產生配對 QR 碼。");
+                if (IsCurrentPairContinuation(pairUiGeneration, pairToken))
+                    ShowPairFailure("連線已取消。請重新產生配對 QR 碼。");
             }
             catch
             {
-                if (_pageActive) ShowPairFailure("安全連線失敗。請確認網路，並重新產生配對 QR 碼。");
+                if (IsCurrentPairContinuation(pairUiGeneration, pairToken))
+                    ShowPairFailure("安全連線失敗。請確認網路，並重新產生配對 QR 碼。");
             }
             finally
             {
                 link.ClearCode();
-                ConfirmPairButton.IsEnabled = true;
-                ReadPairingLinkButton.IsEnabled = true;
-                CancelPairButton.IsEnabled = true;
-                PairButton.IsEnabled = true;
+                if (IsCurrentPairContinuation(pairUiGeneration, pairToken))
+                {
+                    ConfirmPairButton.IsEnabled = true;
+                    ReadPairingLinkButton.IsEnabled = true;
+                    CancelPairButton.IsEnabled = true;
+                    PairButton.IsEnabled = true;
+                }
             }
         }
 
@@ -171,28 +180,37 @@ namespace PhoneBox.WindowsPhone81
 
         private async Task RefreshAsync()
         {
-            if (!_pageActive || !_client.IsPaired || _polling)
+            if (!_pageActive || !_client.IsPaired || _activeRefreshRequestId != 0)
                 return;
             EnsureLifetime();
-            _polling = true;
+            long uiGeneration = _uiGeneration;
+            long refreshGeneration = _refreshGeneration;
+            long requestId;
+            unchecked { requestId = ++_nextRefreshRequestId; }
+            if (requestId == 0)
+            {
+                unchecked { requestId = ++_nextRefreshRequestId; }
+            }
+            CancellationToken refreshToken = _lifetime.Token;
+            _activeRefreshRequestId = requestId;
             try
             {
-                PcMetrics metrics = await _client.ReadStateAsync(CurrentToken());
-                if (!_pageActive) return;
+                PcMetrics metrics = await _client.ReadStateAsync(refreshToken);
+                if (!IsCurrentRefreshContinuation(uiGeneration, refreshGeneration, requestId, refreshToken)) return;
                 Render(metrics);
                 ConnectionStateText.Text = _client.PcName + " · 已連線";
                 FeedbackText.Text = "PhoneBox 狀態已更新。";
             }
             catch (OperationCanceledException)
             {
-                if (!_pageActive) return;
+                if (!IsCurrentRefreshContinuation(uiGeneration, refreshGeneration, requestId, refreshToken)) return;
                 SetUnpairedMetrics();
                 ConnectionStateText.Text = _client.IsPaired ? _client.PcName + " · 連線逾時" : "需要重新配對";
                 FeedbackText.Text = _client.IsPaired ? "狀態讀取逾時，請稍後重試。" : "安全連線已中止，請重新配對。";
             }
             catch
             {
-                if (!_pageActive) return;
+                if (!IsCurrentRefreshContinuation(uiGeneration, refreshGeneration, requestId, refreshToken)) return;
                 SetUnpairedMetrics();
                 if (_client.IsPaired)
                 {
@@ -208,13 +226,19 @@ namespace PhoneBox.WindowsPhone81
             }
             finally
             {
-                _polling = false;
+                if (IsCurrentRefreshContinuation(uiGeneration, refreshGeneration, requestId, refreshToken))
+                    _activeRefreshRequestId = 0;
             }
         }
 
         private void StartPolling()
         {
-            if (!_pageActive || !_client.IsPaired) return;
+            StartPolling(_uiGeneration);
+        }
+
+        private void StartPolling(long expectedUiGeneration)
+        {
+            if (!_pageActive || !_client.IsPaired || _uiGeneration != expectedUiGeneration) return;
             EnsureLifetime();
             _pollTimer.Start();
             RefreshAsync();
@@ -269,10 +293,14 @@ namespace PhoneBox.WindowsPhone81
             SetUnpairedMetrics();
         }
 
-        private CancellationToken CurrentToken()
+        private long BeginRePair()
         {
-            EnsureLifetime();
-            return _lifetime.Token;
+            _pollTimer.Stop();
+            InvalidateAsyncUi();
+            CancelLifetime();
+            _lifetime = new CancellationTokenSource();
+            _client.Clear();
+            return _uiGeneration;
         }
 
         private void EnsureLifetime()
@@ -282,6 +310,36 @@ namespace PhoneBox.WindowsPhone81
                 if (_lifetime != null) _lifetime.Dispose();
                 _lifetime = new CancellationTokenSource();
             }
+        }
+
+        private void CancelLifetime()
+        {
+            if (_lifetime == null) return;
+            _lifetime.Cancel();
+            _lifetime.Dispose();
+            _lifetime = null;
+        }
+
+        private void InvalidateAsyncUi()
+        {
+            unchecked
+            {
+                _uiGeneration++;
+                _refreshGeneration++;
+            }
+            _activeRefreshRequestId = 0;
+        }
+
+        private bool IsCurrentPairContinuation(long uiGeneration, CancellationToken token)
+        {
+            return _pageActive && _uiGeneration == uiGeneration && !token.IsCancellationRequested;
+        }
+
+        private bool IsCurrentRefreshContinuation(long uiGeneration, long refreshGeneration, long requestId,
+            CancellationToken token)
+        {
+            return _pageActive && _uiGeneration == uiGeneration && _refreshGeneration == refreshGeneration &&
+                _activeRefreshRequestId == requestId && !token.IsCancellationRequested;
         }
 
         private void App_SecurityStateResetRequested(object sender, EventArgs e)
@@ -324,12 +382,8 @@ namespace PhoneBox.WindowsPhone81
         {
             _pageActive = false;
             _pollTimer.Stop();
-            if (_lifetime != null)
-            {
-                _lifetime.Cancel();
-                _lifetime.Dispose();
-                _lifetime = null;
-            }
+            InvalidateAsyncUi();
+            CancelLifetime();
             _client.Clear();
             ClearPendingLink();
             PairingUriTextBox.Text = String.Empty;

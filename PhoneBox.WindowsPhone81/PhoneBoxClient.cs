@@ -27,11 +27,9 @@ namespace PhoneBox.WindowsPhone81
         private const int MaxBodyBytes = 256 * 1024;
         private const string DeviceModel = "Windows Phone 8.1";
 
-        private string _token;
-        private string _fingerprint;
-        private string _pc;
-        private string[] _hosts;
-        private int _port;
+        private readonly object _sessionGate = new object();
+        private ClientSession _session;
+        private long _pairEpoch;
         private readonly string _deviceId;
 
         public PhoneBoxClient()
@@ -39,19 +37,29 @@ namespace PhoneBox.WindowsPhone81
             _deviceId = PhoneBoxIdentity.GetDeviceId();
         }
 
-        public bool IsPaired { get { return !String.IsNullOrEmpty(_token); } }
-        public string PcName { get { return _pc; } }
+        public bool IsPaired { get { return GetSessionSnapshot() != null; } }
+        public string PcName
+        {
+            get
+            {
+                ClientSession session = GetSessionSnapshot();
+                return session == null ? null : session.Pc;
+            }
+        }
 
         public async Task<PairResult> PairAsync(PairingLink link, CancellationToken cancellationToken)
         {
             // A new claim is a new trust decision. Never let an earlier token survive any outcome.
-            Clear();
+            long pairEpoch = BeginPair();
             try
             {
-                Exception lastError = null;
-                bool sawPinMismatch = false;
                 for (int i = 0; i < link.Hosts.Count; i++)
                 {
+                    if (!IsPairAttemptCurrent(pairEpoch, cancellationToken))
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        return PairResult.Failed;
+                    }
                     StreamSocket socket = new StreamSocket();
                     try
                     {
@@ -59,36 +67,36 @@ namespace PhoneBox.WindowsPhone81
                         {
                             await ConnectPinnedAsync(socket, link.Hosts[i], link.Port, link.Fingerprint, cancellationToken);
                         }
-                        catch (OperationCanceledException)
+                        catch (ConnectTimeoutException)
                         {
-                            socket.Dispose();
-                            throw;
+                            continue;
+                        }
+                        catch (TransientConnectException)
+                        {
+                            continue;
                         }
                         catch (PinMismatchException)
                         {
-                            sawPinMismatch = true;
-                            Clear();
-                            socket.Dispose();
-                            continue;
-                        }
-                        catch (Exception ex)
-                        {
-                            lastError = ex;
-                            socket.Dispose();
-                            continue;
+                            ClearPairAttempt(pairEpoch);
+                            return PairResult.PinMismatch;
                         }
 
+                        if (!IsPairAttemptCurrent(pairEpoch, cancellationToken))
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            return PairResult.Failed;
+                        }
                         // The one-time code is sent exactly once, and only after this socket's leaf certificate matches.
                         HttpReply reply = await SendRequestAsync(socket,
                             BuildClaimRequest(link, link.Hosts[i]), cancellationToken);
                         if (reply.Status == 403)
                         {
-                            Clear();
+                            ClearPairAttempt(pairEpoch);
                             return PairResult.Refused;
                         }
                         if (reply.Status != 200)
                         {
-                            Clear();
+                            ClearPairAttempt(pairEpoch);
                             return PairResult.Failed;
                         }
 
@@ -100,27 +108,28 @@ namespace PhoneBox.WindowsPhone81
                         }
                         catch
                         {
-                            Clear();
+                            ClearPairAttempt(pairEpoch);
                             return PairResult.InvalidResponse;
                         }
 
-                        _pc = link.Pc;
-                        _fingerprint = link.Fingerprint;
-                        _hosts = claim.Hosts;
-                        _port = claim.Port;
-                        _token = claim.Token;
+                        ClientSession session = new ClientSession(link.Pc, link.Fingerprint, claim.Hosts,
+                            claim.Port, claim.Token);
+                        if (!TryCommitPair(pairEpoch, session, cancellationToken))
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            return PairResult.Failed;
+                        }
                         return PairResult.Paired;
                     }
                     catch (OperationCanceledException)
                     {
-                        Clear();
+                        ClearPairAttempt(pairEpoch);
                         throw;
                     }
-                    catch (Exception ex)
+                    catch
                     {
                         // Never repeat a claim POST after it may have reached the agent.
-                        lastError = ex;
-                        Clear();
+                        ClearPairAttempt(pairEpoch);
                         return PairResult.Failed;
                     }
                     finally
@@ -129,13 +138,8 @@ namespace PhoneBox.WindowsPhone81
                     }
                 }
 
-                if (sawPinMismatch)
-                {
-                    Clear();
-                    return PairResult.PinMismatch;
-                }
-                Clear();
-                return lastError == null ? PairResult.Unreachable : PairResult.Unreachable;
+                ClearPairAttempt(pairEpoch);
+                return PairResult.Unreachable;
             }
             finally
             {
@@ -145,45 +149,92 @@ namespace PhoneBox.WindowsPhone81
 
         public async Task<PcMetrics> ReadStateAsync(CancellationToken cancellationToken)
         {
-            if (!IsPaired)
+            ClientSession session = GetSessionSnapshot();
+            if (session == null)
                 throw new InvalidOperationException("尚未配對。");
 
             Exception lastError = null;
-            for (int i = 0; i < _hosts.Length; i++)
+            for (int i = 0; i < session.Hosts.Length; i++)
             {
                 StreamSocket socket = new StreamSocket();
                 try
                 {
                     try
                     {
-                        await ConnectPinnedAsync(socket, _hosts[i], _port, _fingerprint, cancellationToken);
+                        await ConnectPinnedAsync(socket, session.Hosts[i], session.Port, session.Fingerprint, cancellationToken);
                     }
                     catch (OperationCanceledException)
                     {
                         throw;
                     }
+                    catch (ConnectTimeoutException ex)
+                    {
+                        lastError = ex;
+                        continue;
+                    }
+                    catch (TransientConnectException ex)
+                    {
+                        lastError = ex;
+                        continue;
+                    }
                     catch (PinMismatchException)
                     {
-                        Clear();
+                        ClearSessionIfCurrent(session);
+                        throw;
+                    }
+                    catch
+                    {
+                        ClearSessionIfCurrent(session);
                         throw;
                     }
 
-                    byte[] request;
                     HttpReply reply;
                     try
                     {
                         // Construct the bearer-bearing HTTP bytes only after this exact socket is pinned.
-                        request = BuildStateRequest(_hosts[i]);
+                        byte[] request = BuildStateRequest(session, session.Hosts[i]);
                         reply = await SendRequestAsync(socket, request, cancellationToken);
                     }
-                    catch
+                    catch (OperationCanceledException)
                     {
-                        Clear();
                         throw;
+                    }
+                    catch (WriteTimeoutException ex)
+                    {
+                        lastError = ex;
+                        continue;
+                    }
+                    catch (ReadTimeoutException ex)
+                    {
+                        lastError = ex;
+                        continue;
+                    }
+                    catch (EndOfStreamException ex)
+                    {
+                        lastError = ex;
+                        continue;
+                    }
+                    catch (RequestTransportException ex)
+                    {
+                        lastError = ex;
+                        continue;
+                    }
+                    catch (InvalidDataException)
+                    {
+                        ClearSessionIfCurrent(session);
+                        throw;
+                    }
+
+                    if (reply.Status == 408 || reply.Status == 429 || reply.Status >= 500)
+                    {
+                        lastError = new IOException("桌機代理暫時無法處理狀態讀取。");
+                        continue;
                     }
                     if (reply.Status != 200)
                     {
-                        Clear();
+                        ClearSessionIfCurrent(session);
+                        if (reply.Status == 401 || reply.Status == 403)
+                            throw new InvalidDataException("桌機代理拒絕了目前的配對憑證。");
                         throw new InvalidDataException("桌機代理拒絕了狀態讀取。");
                     }
 
@@ -196,7 +247,7 @@ namespace PhoneBox.WindowsPhone81
                     }
                     catch
                     {
-                        Clear();
+                        ClearSessionIfCurrent(session);
                         throw new InvalidDataException("桌機代理回傳的狀態資料格式錯誤。");
                     }
                     return state.Pc;
@@ -213,9 +264,10 @@ namespace PhoneBox.WindowsPhone81
                 {
                     throw;
                 }
-                catch (Exception ex)
+                catch
                 {
-                    lastError = ex;
+                    ClearSessionIfCurrent(session);
+                    throw;
                 }
                 finally
                 {
@@ -229,11 +281,64 @@ namespace PhoneBox.WindowsPhone81
 
         public void Clear()
         {
-            _token = null;
-            _fingerprint = null;
-            _pc = null;
-            _hosts = null;
-            _port = 0;
+            lock (_sessionGate)
+            {
+                unchecked { _pairEpoch++; }
+                _session = null;
+            }
+        }
+
+        private long BeginPair()
+        {
+            lock (_sessionGate)
+            {
+                unchecked { _pairEpoch++; }
+                _session = null;
+                return _pairEpoch;
+            }
+        }
+
+        private ClientSession GetSessionSnapshot()
+        {
+            lock (_sessionGate) return _session;
+        }
+
+        private bool TryCommitPair(long pairEpoch, ClientSession session, CancellationToken cancellationToken)
+        {
+            lock (_sessionGate)
+            {
+                if (_pairEpoch != pairEpoch || cancellationToken.IsCancellationRequested)
+                    return false;
+                _session = session;
+                return true;
+            }
+        }
+
+        private bool IsPairAttemptCurrent(long pairEpoch, CancellationToken cancellationToken)
+        {
+            lock (_sessionGate)
+                return _pairEpoch == pairEpoch && !cancellationToken.IsCancellationRequested;
+        }
+
+        private void ClearPairAttempt(long pairEpoch)
+        {
+            lock (_sessionGate)
+            {
+                if (_pairEpoch == pairEpoch)
+                    _session = null;
+            }
+        }
+
+        private void ClearSessionIfCurrent(ClientSession session)
+        {
+            lock (_sessionGate)
+            {
+                if (Object.ReferenceEquals(_session, session))
+                {
+                    unchecked { _pairEpoch++; }
+                    _session = null;
+                }
+            }
         }
 
         private async Task ConnectPinnedAsync(StreamSocket socket, string host, int port, string expectedFingerprint,
@@ -252,16 +357,46 @@ namespace PhoneBox.WindowsPhone81
                     await socket.ConnectAsync(new HostName(host), port.ToString(CultureInfo.InvariantCulture),
                         SocketProtectionLevel.Tls12).AsTask(timeout.Token);
                 }
-                catch
+                catch (OperationCanceledException ex)
                 {
+                    if (cancellationToken.IsCancellationRequested)
+                        cancellationToken.ThrowIfCancellationRequested();
+                    if (timeout.IsCancellationRequested)
+                        throw new ConnectTimeoutException("連線逾時。", ex);
+                    throw new TerminalConnectException("連線非預期地中止。", ex);
+                }
+                catch (Exception ex)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                        cancellationToken.ThrowIfCancellationRequested();
+
+                    SocketErrorStatus status;
                     try
                     {
-                        if (socket.Information.ServerCertificateErrors.Count > 0)
-                            throw new PinMismatchException("TLS 憑證驗證失敗。");
+                        status = SocketError.GetStatus(ex.HResult);
                     }
-                    catch (PinMismatchException) { throw; }
-                    catch { }
-                    throw;
+                    catch (Exception mappingException)
+                    {
+                        throw new TerminalConnectException("無法判斷連線失敗原因。", mappingException);
+                    }
+
+                    switch (status)
+                    {
+                        case SocketErrorStatus.ConnectionTimedOut:
+                        case SocketErrorStatus.HostNotFound:
+                        case SocketErrorStatus.NonAuthoritativeHostNotFound:
+                        case SocketErrorStatus.ConnectionRefused:
+                        case SocketErrorStatus.NetworkIsUnreachable:
+                        case SocketErrorStatus.UnreachableHost:
+                        case SocketErrorStatus.NetworkIsDown:
+                        case SocketErrorStatus.NetworkDroppedConnectionOnReset:
+                        case SocketErrorStatus.SoftwareCausedConnectionAbort:
+                        case SocketErrorStatus.ConnectionResetByPeer:
+                        case SocketErrorStatus.HostIsDown:
+                            throw new TransientConnectException("暫時無法連線到桌機代理。", ex);
+                        default:
+                            throw new TerminalConnectException("桌機代理連線失敗。", ex);
+                    }
                 }
             }
 
@@ -345,11 +480,11 @@ namespace PhoneBox.WindowsPhone81
             return result;
         }
 
-        private byte[] BuildStateRequest(string host)
+        private byte[] BuildStateRequest(ClientSession session, string host)
         {
             string headers = "GET /api/state HTTP/1.1\r\n" +
-                "Host: " + host + ":" + _port.ToString(CultureInfo.InvariantCulture) + "\r\n" +
-                "Authorization: Bearer " + _token + "\r\n" +
+                "Host: " + host + ":" + session.Port.ToString(CultureInfo.InvariantCulture) + "\r\n" +
+                "Authorization: Bearer " + session.Token + "\r\n" +
                 "X-PhoneBox-Device: " + _deviceId + "\r\n" +
                 "X-PhoneBox-Model: " + DeviceModel + "\r\n" +
                 "Connection: close\r\n" +
@@ -378,20 +513,66 @@ namespace PhoneBox.WindowsPhone81
             using (CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
                 timeout.CancelAfter(WriteTimeoutMs);
-                using (DataWriter writer = new DataWriter(socket.OutputStream))
+                try
                 {
-                    writer.WriteBytes(request);
-                    await writer.StoreAsync().AsTask(timeout.Token);
-                    await writer.FlushAsync().AsTask(timeout.Token);
-                    writer.DetachStream();
+                    using (DataWriter writer = new DataWriter(socket.OutputStream))
+                    {
+                        writer.WriteBytes(request);
+                        await writer.StoreAsync().AsTask(timeout.Token);
+                        await writer.FlushAsync().AsTask(timeout.Token);
+                        writer.DetachStream();
+                    }
+                }
+                catch (OperationCanceledException ex)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                        cancellationToken.ThrowIfCancellationRequested();
+                    if (timeout.IsCancellationRequested)
+                        throw new WriteTimeoutException("寫入桌機代理逾時。", ex);
+                    throw new RequestTransportException("寫入桌機代理時連線中止。", ex);
+                }
+                catch (Exception ex)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                        cancellationToken.ThrowIfCancellationRequested();
+                    if (timeout.IsCancellationRequested)
+                        throw new WriteTimeoutException("寫入桌機代理逾時。", ex);
+                    throw new RequestTransportException("無法寫入桌機代理。", ex);
                 }
             }
 
             using (CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
                 timeout.CancelAfter(ReadTimeoutMs);
-                using (SocketByteReader reader = new SocketByteReader(socket.InputStream))
-                    return await ReadResponseAsync(reader, timeout.Token);
+                try
+                {
+                    using (SocketByteReader reader = new SocketByteReader(socket.InputStream))
+                        return await ReadResponseAsync(reader, timeout.Token);
+                }
+                catch (OperationCanceledException ex)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                        cancellationToken.ThrowIfCancellationRequested();
+                    if (timeout.IsCancellationRequested)
+                        throw new ReadTimeoutException("讀取桌機代理逾時。", ex);
+                    throw new RequestTransportException("讀取桌機代理時連線中止。", ex);
+                }
+                catch (EndOfStreamException)
+                {
+                    throw;
+                }
+                catch (InvalidDataException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                        cancellationToken.ThrowIfCancellationRequested();
+                    if (timeout.IsCancellationRequested)
+                        throw new ReadTimeoutException("讀取桌機代理逾時。", ex);
+                    throw new RequestTransportException("無法讀取桌機代理。", ex);
+                }
             }
         }
 
@@ -400,11 +581,19 @@ namespace PhoneBox.WindowsPhone81
             int headerBytes = 0;
             string statusLine = await reader.ReadLineAsync(8192, cancellationToken);
             headerBytes += statusLine.Length + 2;
-            string[] statusParts = statusLine.Split(new[] { ' ' }, 3, StringSplitOptions.RemoveEmptyEntries);
-            int status;
-            if (statusParts.Length < 2 || statusParts[0] != "HTTP/1.1" ||
-                !Int32.TryParse(statusParts[1], NumberStyles.None, CultureInfo.InvariantCulture, out status))
+            if (headerBytes > MaxHeaderBytes)
+                throw new InvalidDataException("HTTP 標頭超過大小限制。");
+
+            if (statusLine.Length < 12 || !statusLine.StartsWith("HTTP/1.1 ", StringComparison.Ordinal) ||
+                statusLine[9] < '0' || statusLine[9] > '9' ||
+                statusLine[10] < '0' || statusLine[10] > '9' ||
+                statusLine[11] < '0' || statusLine[11] > '9' ||
+                (statusLine.Length > 12 && statusLine[12] != ' '))
                 throw new InvalidDataException("HTTP 狀態列格式錯誤。");
+            int status = ((statusLine[9] - '0') * 100) + ((statusLine[10] - '0') * 10) +
+                (statusLine[11] - '0');
+            if (status < 100 || status > 599)
+                throw new InvalidDataException("HTTP 狀態碼超出範圍。");
 
             Dictionary<string, string> headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             while (true)
@@ -420,19 +609,22 @@ namespace PhoneBox.WindowsPhone81
                 if (colon <= 0) throw new InvalidDataException("HTTP 標頭格式錯誤。");
                 string name = line.Substring(0, colon);
                 string value = line.Substring(colon + 1).Trim();
-                if (!IsHeaderName(name) || HasHeaderControl(value) || headers.ContainsKey(name))
-                    throw new InvalidDataException("HTTP 標頭無效或重複。");
+                if (!IsHeaderName(name) || HasHeaderControl(value))
+                    throw new InvalidDataException("HTTP 標頭無效。");
+
+                string existing;
+                if (headers.TryGetValue(name, out existing))
+                {
+                    if (IsCriticalSingleHeader(name))
+                        throw new InvalidDataException("HTTP 關鍵標頭重複。");
+                    if (String.Equals(name, "Connection", StringComparison.OrdinalIgnoreCase))
+                        headers[name] = existing + "," + value;
+                    // Repeated unused fields, including Set-Cookie, are deliberately not joined or interpreted.
+                    continue;
+                }
                 headers.Add(name, value);
             }
 
-            if (status != 200 && status != 403)
-                return new HttpReply(status, new byte[0]);
-            if (status == 403)
-                return new HttpReply(status, new byte[0]);
-
-            string contentType;
-            if (!headers.TryGetValue("Content-Type", out contentType) || !IsJsonContentType(contentType))
-                throw new InvalidDataException("HTTP 回應不是 JSON。");
             string contentEncoding;
             if (headers.TryGetValue("Content-Encoding", out contentEncoding) &&
                 !String.Equals(contentEncoding, "identity", StringComparison.OrdinalIgnoreCase))
@@ -455,8 +647,7 @@ namespace PhoneBox.WindowsPhone81
             else if (hasLength)
             {
                 int length;
-                if (!Int32.TryParse(lengthText, NumberStyles.None, CultureInfo.InvariantCulture, out length) ||
-                    length < 1 || length > MaxBodyBytes)
+                if (!TryParseAsciiDecimal(lengthText, out length) || length > MaxBodyBytes)
                     throw new InvalidDataException("HTTP 回應長度超出限制。");
                 body = await reader.ReadExactlyAsync(length, cancellationToken);
             }
@@ -465,10 +656,23 @@ namespace PhoneBox.WindowsPhone81
                 if (!HasConnectionClose(connection))
                     throw new InvalidDataException("HTTP 回應缺少明確的結束方式。");
                 body = await reader.ReadToEndAsync(MaxBodyBytes, cancellationToken);
-                if (body.Length == 0) throw new InvalidDataException("HTTP 回應本文為空。");
             }
-            if (body.Length == 0 || body.Length > MaxBodyBytes)
+
+            if (body.Length > MaxBodyBytes)
                 throw new InvalidDataException("HTTP 回應本文大小錯誤。");
+
+            string contentType;
+            bool hasContentType = headers.TryGetValue("Content-Type", out contentType);
+            string mediaType = null;
+            if (hasContentType && !TryGetContentMediaType(contentType, out mediaType))
+                throw new InvalidDataException("HTTP 內容類型格式錯誤。");
+            if (status == 200)
+            {
+                if (body.Length == 0)
+                    throw new InvalidDataException("HTTP 回應本文為空。");
+                if (!hasContentType || !IsJsonMediaType(mediaType))
+                    throw new InvalidDataException("HTTP 回應不是 JSON。");
+            }
             return new HttpReply(status, body);
         }
 
@@ -495,14 +699,46 @@ namespace PhoneBox.WindowsPhone81
                         throw new InvalidDataException("HTTP 回應本文超過大小限制。");
                     byte[] chunk = await reader.ReadExactlyAsync(size, cancellationToken);
                     body.Write(chunk, 0, chunk.Length);
-                    if (await reader.ReadByteAsync(cancellationToken) != 13 || await reader.ReadByteAsync(cancellationToken) != 10)
+                    int carriageReturn = await reader.ReadByteAsync(cancellationToken);
+                    if (carriageReturn < 0)
+                        throw new EndOfStreamException("HTTP 區塊結尾提前結束。");
+                    if (carriageReturn != 13)
+                        throw new InvalidDataException("HTTP 區塊結尾格式錯誤。");
+                    int lineFeed = await reader.ReadByteAsync(cancellationToken);
+                    if (lineFeed < 0)
+                        throw new EndOfStreamException("HTTP 區塊結尾提前結束。");
+                    if (lineFeed != 10)
                         throw new InvalidDataException("HTTP 區塊結尾格式錯誤。");
                 }
             }
         }
 
+        private static bool IsCriticalSingleHeader(string name)
+        {
+            return String.Equals(name, "Content-Length", StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(name, "Transfer-Encoding", StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(name, "Content-Type", StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(name, "Content-Encoding", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool TryParseAsciiDecimal(string text, out int value)
+        {
+            value = 0;
+            if (String.IsNullOrEmpty(text)) return false;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (c < '0' || c > '9') return false;
+                int digit = c - '0';
+                if (value > (Int32.MaxValue - digit) / 10) return false;
+                value = (value * 10) + digit;
+            }
+            return true;
+        }
+
         private static bool IsHeaderName(string name)
         {
+            if (String.IsNullOrEmpty(name)) return false;
             for (int i = 0; i < name.Length; i++)
             {
                 char c = name[i];
@@ -519,11 +755,57 @@ namespace PhoneBox.WindowsPhone81
             return false;
         }
 
-        private static bool IsJsonContentType(string contentType)
+        private static bool TryGetContentMediaType(string contentType, out string mediaType)
         {
-            string mediaType = contentType.Split(';')[0].Trim();
+            mediaType = null;
+            if (String.IsNullOrEmpty(contentType)) return false;
+            string[] parts = contentType.Split(';');
+            mediaType = parts[0].Trim();
+            int slash = mediaType.IndexOf('/');
+            if (slash <= 0 || slash != mediaType.LastIndexOf('/') || slash == mediaType.Length - 1 ||
+                !IsHeaderName(mediaType.Substring(0, slash)) || !IsHeaderName(mediaType.Substring(slash + 1)))
+                return false;
+
+            for (int i = 1; i < parts.Length; i++)
+            {
+                string parameter = parts[i].Trim();
+                int equals = parameter.IndexOf('=');
+                if (equals <= 0 || equals == parameter.Length - 1 ||
+                    !IsHeaderName(parameter.Substring(0, equals).Trim()))
+                    return false;
+                string parameterValue = parameter.Substring(equals + 1).Trim();
+                if (parameterValue.Length == 0) return false;
+                if (parameterValue[0] == '"')
+                {
+                    if (!IsValidQuotedHeaderValue(parameterValue)) return false;
+                }
+                else if (!IsHeaderName(parameterValue))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static bool IsValidQuotedHeaderValue(string value)
+        {
+            if (value.Length < 2 || value[0] != '"' || value[value.Length - 1] != '"') return false;
+            for (int i = 1; i < value.Length - 1; i++)
+            {
+                if (value[i] == '"') return false;
+                if (value[i] == '\\')
+                {
+                    i++;
+                    if (i >= value.Length - 1) return false;
+                }
+            }
+            return true;
+        }
+
+        private static bool IsJsonMediaType(string mediaType)
+        {
             return String.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase) ||
-                (mediaType.StartsWith("application/", StringComparison.OrdinalIgnoreCase) &&
+                (mediaType != null && mediaType.StartsWith("application/", StringComparison.OrdinalIgnoreCase) &&
                  mediaType.EndsWith("+json", StringComparison.OrdinalIgnoreCase));
         }
 
@@ -571,6 +853,55 @@ namespace PhoneBox.WindowsPhone81
         private sealed class PinMismatchException : IOException
         {
             public PinMismatchException(string message) : base(message) { }
+        }
+
+        private sealed class ConnectTimeoutException : IOException
+        {
+            public ConnectTimeoutException(string message, Exception innerException) : base(message, innerException) { }
+        }
+
+        private sealed class TransientConnectException : IOException
+        {
+            public TransientConnectException(string message, Exception innerException) : base(message, innerException) { }
+        }
+
+        private sealed class TerminalConnectException : IOException
+        {
+            public TerminalConnectException(string message, Exception innerException) : base(message, innerException) { }
+        }
+
+        private sealed class WriteTimeoutException : IOException
+        {
+            public WriteTimeoutException(string message, Exception innerException) : base(message, innerException) { }
+        }
+
+        private sealed class ReadTimeoutException : IOException
+        {
+            public ReadTimeoutException(string message, Exception innerException) : base(message, innerException) { }
+        }
+
+        private sealed class RequestTransportException : IOException
+        {
+            public RequestTransportException(string message, Exception innerException) : base(message, innerException) { }
+        }
+
+        private sealed class ClientSession
+        {
+            public ClientSession(string pc, string fingerprint, string[] hosts, int port, string token)
+            {
+                Pc = pc;
+                Fingerprint = fingerprint;
+                Hosts = new string[hosts.Length];
+                Array.Copy(hosts, Hosts, hosts.Length);
+                Port = port;
+                Token = token;
+            }
+
+            public readonly string Pc;
+            public readonly string Fingerprint;
+            public readonly string[] Hosts;
+            public readonly int Port;
+            public readonly string Token;
         }
 
         internal enum PairResult
@@ -690,50 +1021,46 @@ namespace PhoneBox.WindowsPhone81
 
         public async Task<int> ReadByteAsync(CancellationToken cancellationToken)
         {
-            if (_offset >= _buffer.Length)
-            {
-                if (_eof) return -1;
-                uint loaded = await _reader.LoadAsync(4096).AsTask(cancellationToken);
-                if (loaded == 0)
-                {
-                    _eof = true;
-                    return -1;
-                }
-                _buffer = new byte[(int)loaded];
-                _reader.ReadBytes(_buffer);
-                _offset = 0;
-            }
+            if (_offset >= _buffer.Length && !await LoadBufferAsync(cancellationToken)) return -1;
             return _buffer[_offset++];
         }
 
         public async Task<string> ReadLineAsync(int maxBytes, CancellationToken cancellationToken)
         {
             StringBuilder line = new StringBuilder();
-            while (line.Length <= maxBytes)
+            while (true)
             {
                 int value = await ReadByteAsync(cancellationToken);
                 if (value < 0) throw new EndOfStreamException("HTTP 回應提前結束。");
                 if (value == 13)
                 {
-                    if (await ReadByteAsync(cancellationToken) != 10)
+                    int lineFeed = await ReadByteAsync(cancellationToken);
+                    if (lineFeed < 0)
+                        throw new EndOfStreamException("HTTP 行結尾提前結束。");
+                    if (lineFeed != 10)
                         throw new InvalidDataException("HTTP 行結尾格式錯誤。");
                     return line.ToString();
                 }
                 if (value == 10 || value == 0 || value > 127)
                     throw new InvalidDataException("HTTP 行含有無效字元。");
+                if (line.Length >= maxBytes)
+                    throw new InvalidDataException("HTTP 行超過長度限制。");
                 line.Append((char)value);
             }
-            throw new InvalidDataException("HTTP 行超過長度限制。");
         }
 
         public async Task<byte[]> ReadExactlyAsync(int length, CancellationToken cancellationToken)
         {
             byte[] result = new byte[length];
-            for (int i = 0; i < length; i++)
+            int copied = 0;
+            while (copied < length)
             {
-                int value = await ReadByteAsync(cancellationToken);
-                if (value < 0) throw new EndOfStreamException("HTTP 本文未完整傳送。");
-                result[i] = (byte)value;
+                if (_offset >= _buffer.Length && !await LoadBufferAsync(cancellationToken))
+                    throw new EndOfStreamException("HTTP 本文未完整傳送。");
+                int count = Math.Min(length - copied, _buffer.Length - _offset);
+                System.Buffer.BlockCopy(_buffer, _offset, result, copied, count);
+                _offset += count;
+                copied += count;
             }
             return result;
         }
@@ -742,15 +1069,35 @@ namespace PhoneBox.WindowsPhone81
         {
             using (MemoryStream output = new MemoryStream())
             {
-                int value;
-                while ((value = await ReadByteAsync(cancellationToken)) >= 0)
+                while (true)
                 {
-                    if (output.Length >= maxLength)
+                    if (_offset >= _buffer.Length && !await LoadBufferAsync(cancellationToken))
+                        return output.ToArray();
+                    int available = _buffer.Length - _offset;
+                    if (output.Length + available > maxLength)
                         throw new InvalidDataException("HTTP 本文超過大小限制。");
-                    output.WriteByte((byte)value);
+                    output.Write(_buffer, _offset, available);
+                    _offset += available;
                 }
-                return output.ToArray();
             }
+        }
+
+        private async Task<bool> LoadBufferAsync(CancellationToken cancellationToken)
+        {
+            if (_offset < _buffer.Length) return true;
+            if (_eof) return false;
+            uint loaded = await _reader.LoadAsync(4096).AsTask(cancellationToken);
+            if (loaded == 0)
+            {
+                _eof = true;
+                _buffer = new byte[0];
+                _offset = 0;
+                return false;
+            }
+            _buffer = new byte[(int)loaded];
+            _reader.ReadBytes(_buffer);
+            _offset = 0;
+            return true;
         }
 
         public void Dispose()
